@@ -1,0 +1,200 @@
+name: Build Binaries
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_call:
+    secrets:
+      MACOS_CERT_B64:
+        required: false
+      MACOS_CERT_PASSWORD:
+        required: false
+      MACOS_SIGNING_IDENTITY:
+        required: false
+      MACOS_NOTARY_APPLE_ID:
+        required: false
+      MACOS_NOTARY_PASSWORD:
+        required: false
+      MACOS_TEAM_ID:
+        required: false
+      WIN_CERT_B64:
+        required: false
+      WIN_CERT_PASSWORD:
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            runner: ubuntu-latest
+            arch: x64
+            hosted: true
+          - name: macos-x64
+            runner: macos-latest
+            arch: x64
+            hosted: true
+          - name: windows-x64
+            runner: windows-latest
+            arch: x64
+            hosted: true
+          - name: linux-arm64
+            runner: [self-hosted, linux, arm64]
+            arch: arm64
+            hosted: false
+          - name: macos-arm64
+            runner: [self-hosted, macos, arm64]
+            arch: arm64
+            hosted: false
+          - name: windows-arm64
+            runner: [self-hosted, windows, arm64]
+            arch: arm64
+            hosted: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python (hosted runners)
+        if: matrix.hosted == true
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Linux system deps (hosted)
+        if: runner.os == 'Linux' && matrix.hosted == true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3 python3-pip python3-tk
+
+      - name: Install PyInstaller (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pyinstaller
+
+      - name: Install PyInstaller (macOS/Windows)
+        if: runner.os != 'Linux'
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pyinstaller
+
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        run: bash packaging/build_linux.sh
+
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        run: bash packaging/build_macos.sh
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        run: powershell -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1
+
+      - name: Sign macOS binary (optional)
+        if: runner.os == 'macOS'
+        env:
+          MACOS_CERT_B64: ${{ secrets['MACOS_CERT_B64'] }}
+          MACOS_CERT_PASSWORD: ${{ secrets['MACOS_CERT_PASSWORD'] }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets['MACOS_SIGNING_IDENTITY'] }}
+        run: |
+          if [ -z "$MACOS_CERT_B64" ] || [ -z "$MACOS_CERT_PASSWORD" ] || [ -z "$MACOS_SIGNING_IDENTITY" ]; then
+            echo "macOS signing skipped: missing secrets."
+            exit 0
+          fi
+          CERT_PATH="$RUNNER_TEMP/cert.p12"
+          KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain"
+          KEYCHAIN_PASSWORD="temporary"
+
+          echo "$MACOS_CERT_B64" | base64 -D > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -k "$KEYCHAIN_PATH" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          if [ -d "dist/TeslaUSBFormatter.app" ]; then
+            codesign --force --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" "dist/TeslaUSBFormatter.app"
+          else
+            codesign --force --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" "dist/TeslaUSBFormatter"
+          fi
+
+      - name: Notarize macOS binary (optional)
+        if: runner.os == 'macOS'
+        env:
+          MACOS_NOTARY_APPLE_ID: ${{ secrets['MACOS_NOTARY_APPLE_ID'] }}
+          MACOS_NOTARY_PASSWORD: ${{ secrets['MACOS_NOTARY_PASSWORD'] }}
+          MACOS_TEAM_ID: ${{ secrets['MACOS_TEAM_ID'] }}
+        run: |
+          if [ -z "$MACOS_NOTARY_APPLE_ID" ] || [ -z "$MACOS_NOTARY_PASSWORD" ] || [ -z "$MACOS_TEAM_ID" ]; then
+            echo "macOS notarization skipped: missing secrets."
+            exit 0
+          fi
+          ZIP_PATH="$RUNNER_TEMP/TeslaUSBFormatter-macos.zip"
+          if [ -d "dist/TeslaUSBFormatter.app" ]; then
+            ditto -c -k --sequesterRsrc --keepParent "dist/TeslaUSBFormatter.app" "$ZIP_PATH"
+          else
+            ditto -c -k "dist/TeslaUSBFormatter" "$ZIP_PATH"
+          fi
+
+          xcrun notarytool submit "$ZIP_PATH" --apple-id "$MACOS_NOTARY_APPLE_ID" --password "$MACOS_NOTARY_PASSWORD" --team-id "$MACOS_TEAM_ID" --wait
+          if [ -d "dist/TeslaUSBFormatter.app" ]; then
+            xcrun stapler staple "dist/TeslaUSBFormatter.app"
+          fi
+
+      - name: Sign Windows binary (optional)
+        if: runner.os == 'Windows'
+        env:
+          WIN_CERT_B64: ${{ secrets['WIN_CERT_B64'] }}
+          WIN_CERT_PASSWORD: ${{ secrets['WIN_CERT_PASSWORD'] }}
+        run: |
+          if ([string]::IsNullOrEmpty($env:WIN_CERT_B64) -or [string]::IsNullOrEmpty($env:WIN_CERT_PASSWORD)) {
+            Write-Host "Windows signing skipped: missing secrets."
+            exit 0
+          }
+          $certPath = "$env:RUNNER_TEMP\cert.pfx"
+          $bytes = [System.Convert]::FromBase64String($env:WIN_CERT_B64)
+          [IO.File]::WriteAllBytes($certPath, $bytes)
+          signtool sign /f $certPath /p $env:WIN_CERT_PASSWORD /tr http://timestamp.digicert.com /td sha256 /fd sha256 dist\TeslaUSBFormatter.exe
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TeslaUSBFormatter-${{ matrix.name }}
+          path: dist/**
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+
+      - name: Package artifacts
+        run: |
+          cd release
+          for dir in */; do
+            base="${dir%/}"
+            zip -r "${base}.zip" "$dir"
+          done
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*.zip
+          generate_release_notes: true
